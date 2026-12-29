@@ -79,7 +79,7 @@ def call(method: str, path: str, params=None, body=None, retries: int = 2):
 
 
 def get_all(path: str, params: dict):
-    """GET 并自动翻页，返回合并后的 data 列表（或单个对象）。"""
+    """GET 并自动取全，返回合并后的 data 列表（或单个对象）。data.items 类接口没取完时自动补齐，取不全就报错退出。"""
     params = dict(params)
     out, page = [], int(params.get('page', 1))
     while True:
@@ -88,7 +88,7 @@ def get_all(path: str, params: dict):
         res = call('GET', path, params)
         data, meta = res.get('data'), res.get('meta') or {}
         if not isinstance(data, list):
-            return res
+            return _complete_items(path, params, res)
         out += data
         pg = meta.get('pagination') or meta
         total_pages = pg.get('totalPages') or pg.get('pages')
@@ -96,6 +96,45 @@ def get_all(path: str, params: dict):
             break
         page += 1
     return {'data': out, 'meta': {'count': len(out), 'path': path, 'params': params}}
+
+
+def _complete_items(path: str, params: dict, res: dict) -> dict:
+    """data.items 类接口（/valuations/dingda、/portfolio-nav 等）默认只回最近 100 条、单次最多 1000 条。
+    以 total 与实际条数对比判断是否取全，不能只看 truncated（/portfolio-nav 只回 100/1198 条时仍标 false，2026-12-25 实测）；
+    page、pageSize 参数无效。没取全时用 limit=1000，并把结束日期往前移继续取，按 id 去重；仍不全就报错退出。
+    调用方自己传了 limit 时照传，只在 stderr 提醒。"""
+    d = res.get('data')
+    if not isinstance(d, dict) or not isinstance(d.get('items'), list):
+        return res
+    items, total = d['items'], d.get('total')
+    short = (isinstance(total, int) and len(items) < total) or bool(d.get('truncated'))
+    if not short:
+        return res
+    if 'limit' in params:
+        print(f'注意：{path} 只取了 {len(items)}/{total} 条（指定了 limit={params["limit"]}）', file=sys.stderr)
+        return res
+    key = next((k for k in ('tradeDate', 'ratingDate', 'reportDate') if items and k in items[0]), None)
+    endk = 'end' if path.startswith('/star-ratings') else 'endDate'
+    uid = lambda x: x.get('id') or json.dumps(x, sort_keys=True, ensure_ascii=False)
+    got, q, want = {}, {**params, 'limit': 1000}, total
+    for _ in range(200):
+        r = call('GET', path, q)['data']
+        batch = r.get('items') or []
+        if want is None:
+            want = r.get('total')
+        n0 = len(got)
+        for x in batch:
+            got.setdefault(uid(x), x)
+        if (len(got) >= want) if isinstance(want, int) else not r.get('truncated'):
+            break
+        if len(got) == n0 or not key:
+            break
+        q[endk] = min(x[key] for x in batch)[:10]  # 含当天，防止同一天多条被切断；重复的靠 id 去掉
+    if len(got) < want if isinstance(want, int) else r.get('truncated'):
+        sys.exit(f'没取全：{path} 只取到 {len(got)}/{want} 条，请缩小日期区间或加筛选条件后重取，不要用这份数据')
+    out = list(got.values())
+    meta = {**(res.get('meta') or {}), 'rowCount': len(out)}
+    return {**res, 'data': {**d, 'items': out, 'total': len(out), 'truncated': False}, 'meta': meta}
 
 
 def star_range(kind: str, begin: str, end: str) -> dict:
